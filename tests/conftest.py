@@ -24,6 +24,19 @@ ISSUE_TOKEN = (
 COOKIES = "SID=test-sid; HSID=test-hsid; APISID=test-apisid; SAPISID=test-sapisid; SSID=test-ssid"
 
 
+@pytest.fixture(autouse=True)
+def _fake_device_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip the live iOSGuard solver. Unit tests only check the sign-in wiring."""
+
+    async def answer(*_args: object, **_kwargs: object) -> str:
+        return "dGVzdA=="
+
+    monkeypatch.setattr(
+        "custom_components.nest_protect.aiofoyer.iosguard.answer_challenge",
+        answer,
+    )
+
+
 @pytest.fixture
 async def config_entry_with_refresh_token() -> MockConfigEntry:
     """Fixture to initialize a MockConfigEntry."""

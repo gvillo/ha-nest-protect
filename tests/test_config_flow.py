@@ -36,7 +36,7 @@ async def test_step_user_leads_to_auth_method(hass: HomeAssistant) -> None:
 async def test_auth_method_extension_leads_to_extension_step(
     hass: HomeAssistant,
 ) -> None:
-    """Test selecting extension method leads to extension step."""
+    """Test selecting extension method leads to the Google Home extension step."""
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}
     )
@@ -44,12 +44,18 @@ async def test_auth_method_extension_leads_to_extension_step(
         result["flow_id"],
         user_input={"account_type": "production"},
     )
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
-        user_input={"method": "extension"},
-    )
+    with patch(
+        "custom_components.nest_protect.config_flow.start_login",
+        AsyncMock(
+            return_value=MagicMock(url="https://accounts.google.com/embedded/setup")
+        ),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            user_input={"method": "extension"},
+        )
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "extension"
+    assert result["step_id"] == "google_home_extension"
 
 
 async def test_auth_method_manual_leads_to_account_link(
@@ -63,12 +69,18 @@ async def test_auth_method_manual_leads_to_account_link(
         result["flow_id"],
         user_input={"account_type": "production"},
     )
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"],
-        user_input={"method": "manual"},
-    )
+    with patch(
+        "custom_components.nest_protect.config_flow.start_login",
+        AsyncMock(
+            return_value=MagicMock(url="https://accounts.google.com/embedded/setup")
+        ),
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            user_input={"method": "manual"},
+        )
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "account_link"
+    assert result["step_id"] == "google_home"
 
 
 async def test_account_link_stores_refreshed_cookies(

@@ -20,21 +20,34 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
+from .aiofoyer import (
+    FoyerAuthError,
+    FoyerClient,
+    FoyerError,
+    FoyerUnavailableError,
+    Login,
+    Tokens,
+    start_login,
+)
 from .const import (
     CONF_ACCOUNT_TYPE,
     CONF_ANDROID_ID,
     CONF_AUTH_CODE,
     CONF_COOKIES,
+    CONF_FOYER_DEVICE_ID,
+    CONF_FOYER_TOKEN,
     CONF_GOOGLE_EMAIL,
     CONF_HOMES,
     CONF_ISSUE_TOKEN,
     CONF_MASTER_TOKEN,
     CONF_OAUTH_TOKEN,
+    CONF_REDIRECT,
     CONF_REFRESH_TOKEN,
     CREDENTIAL_KEYS,
     DOMAIN,
     LOGGER,
 )
+from .foyer import async_registered_protects, nest_id
 from .homes import account_homes, homes_options, homes_schema
 from .pynest.client import NestClient
 from .pynest.const import EMBEDDED_SETUP_URL, NEST_ENVIRONMENTS
@@ -54,6 +67,9 @@ DESCRIPTION_PLACEHOLDERS = {
     "extension_download_url": "https://github.com/iMicknl/ha-nest-protect/releases/download/v0.5.0/nest-auth-helper.zip",
 }
 
+# Starts the unique ID of an entry that signed in to Google Home. Nest's start "user.".
+GOOGLE_ID_PREFIX = "google."
+
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Config flow for Nest Protect."""
@@ -64,6 +80,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     # Email, oauth_token, android_id and master_token of the last exchange.
     _exchanged_master_token: tuple[str, str, str, str] | None = None
     _master_token_client: NestClient | None = None
+    _foyer_login: Login | None = None
+    # What was pasted last, and the tokens that Google swapped it for.
+    _foyer_tokens: tuple[str, Tokens] | None = None
     # Title and data of the entry to create once the homes are chosen.
     _pending_entry: tuple[str, dict[str, Any]] | None = None
 
@@ -168,9 +187,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return None
 
     def _async_create_or_update_entry(
-        self, data: dict[str, Any], email: str
+        self,
+        data: dict[str, Any],
+        email: str,
+        *,
+        same_account: bool = False,
+        options: dict[str, Any] | None = None,
     ) -> FlowResult:
-        """Create a new entry, or update the entry being reauthenticated/reconfigured."""
+        """Create a new entry, or update the entry being reauthenticated/reconfigured.
+
+        Pass `same_account` if the account has been checked in another way.
+        """
         entry = self._entry_being_updated()
         if entry is None:
             self._abort_if_unique_id_configured()
@@ -190,13 +217,21 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Entries created before v0.4.0 are keyed by their refresh token instead
         # of the Nest user ID, so the account can't be compared. Adopt the account
         # that was just authenticated, unless another entry already owns it.
-        if not entry.unique_id or not entry.unique_id.startswith("user."):
-            if self.hass.config_entries.async_entry_for_domain_unique_id(
+        if (
+            same_account
+            or not entry.unique_id
+            or not entry.unique_id.startswith("user.")
+        ):
+            owner = self.hass.config_entries.async_entry_for_domain_unique_id(
                 DOMAIN, self.unique_id
-            ):
+            )
+            if owner and owner.entry_id != entry.entry_id:
                 return self.async_abort(reason="already_configured")
             return self.async_update_reload_and_abort(
-                entry, unique_id=self.unique_id, data=data
+                entry,
+                unique_id=self.unique_id,
+                data=data,
+                options=entry.options if options is None else options,
             )
 
         self._abort_if_unique_id_mismatch(reason="wrong_account")
@@ -232,11 +267,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Handle auth method selection."""
         if user_input:
             method = user_input["method"]
-            if method == "master_token":
-                return await self.async_step_master_token()
             if method == "extension":
-                return await self.async_step_extension()
-            return await self.async_step_account_link()
+                return await self.async_step_google_home_extension()
+            return await self.async_step_google_home()
 
         return self.async_show_form(
             step_id="auth_method",
@@ -244,9 +277,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 {
                     vol.Required("method", default="extension"): vol.In(
                         {
-                            "extension": "Use the Chrome Extension (recommended)",
-                            "manual": "Enter credentials manually",
-                            "master_token": "Master token (experimental)",
+                            "extension": "Use the Chrome Extension",
+                            "manual": "Enter the callback manually",
                         }
                     ),
                 }
@@ -347,6 +379,127 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
             last_step=True,
         )
+
+    async def async_step_google_home(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Handle signing in to Google Home by pasting the callback."""
+        return await self._async_google_home_form("google_home", user_input)
+
+    async def async_step_google_home_extension(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Handle signing in to Google Home with the callback from the extension."""
+        return await self._async_google_home_form("google_home_extension", user_input)
+
+    async def _async_google_home_form(
+        self, step_id: str, user_input: dict[str, Any] | None
+    ) -> FlowResult:
+        """Start a Google Home sign-in, then swap the callback for tokens.
+
+        Google redirects to an address that only the Google Home app can open, so
+        the user copies it from the browser or from the extension. A normal
+        browser window usually works; a private window is a fallback if Google
+        rejects the sign-in.
+        """
+        session = async_create_clientsession(self.hass)
+        errors: dict[str, str] = {}
+        if self._foyer_login is None:
+            try:
+                self._foyer_login = await start_login(session)
+            except FoyerUnavailableError:
+                errors["base"] = "cannot_connect"
+            except FoyerError as err:
+                LOGGER.error("Google Home sign-in failed: %s", err)
+                errors["base"] = "unknown"
+            if self._foyer_login is None:
+                return self.async_show_form(
+                    step_id=step_id,
+                    data_schema=vol.Schema({vol.Required(CONF_REDIRECT): str}),
+                    description_placeholders={
+                        "login_url": "https://accounts.google.com"
+                    },
+                    errors=errors,
+                )
+
+        if user_input:
+            pasted = user_input[CONF_REDIRECT].strip()
+            try:
+                # The address works only once, so keep the tokens in case a later
+                # step fails and the user tries again.
+                if self._foyer_tokens is None or self._foyer_tokens[0] != pasted:
+                    tokens = await self._foyer_login.finish(session, pasted)
+                    self._foyer_tokens = (pasted, tokens)
+                tokens = self._foyer_tokens[1]
+                client = FoyerClient(session, tokens.refresh_token, tokens.device_id)
+                homes = [home for home in await client.get_homes() if home.protects]
+            except FoyerAuthError as err:
+                LOGGER.debug("Google Home sign-in failed: %s", err)
+                errors["base"] = "invalid_redirect"
+            except FoyerUnavailableError:
+                errors["base"] = "cannot_connect"
+            except FoyerError as err:
+                LOGGER.error("Google Home sign-in failed: %s", err)
+                errors["base"] = "unknown"
+            else:
+                if homes:
+                    self._homes = {home.id: home.name or home.id for home in homes}
+                    return await self._async_finish_google_home(
+                        tokens,
+                        {
+                            nest_id(protect)
+                            for home in homes
+                            for protect in home.protects
+                        },
+                    )
+                errors["base"] = "no_protects"
+
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=vol.Schema({vol.Required(CONF_REDIRECT): str}),
+            description_placeholders={"login_url": self._foyer_login.url},
+            errors=errors,
+        )
+
+    async def _async_finish_google_home(
+        self, tokens: Tokens, nest_ids: set[str]
+    ) -> FlowResult:
+        """Create or update the entry, if this is the right account for it."""
+        await self.async_set_unique_id(f"{GOOGLE_ID_PREFIX}{tokens.account_id}")
+        entry = self._entry_being_updated()
+
+        # An entry that signed in to Nest is keyed by a Nest account ID, which Google
+        # doesn't send, so compare the Protects.
+        registered = {
+            other.entry_id: async_registered_protects(self.hass, other.entry_id).keys()
+            for other in self._async_current_entries()
+        }
+        if any(
+            not nest_ids.isdisjoint(protects)
+            for entry_id, protects in registered.items()
+            if entry is None or entry_id != entry.entry_id
+        ):
+            return self.async_abort(reason="already_configured")
+
+        data = {
+            CONF_FOYER_TOKEN: tokens.refresh_token,
+            CONF_FOYER_DEVICE_ID: tokens.device_id,
+            CONF_ACCOUNT_TYPE: self._default_account_type,
+        }
+        email = tokens.email or "Google Home"
+        if entry is None:
+            return self._async_create_or_update_entry(data, email)
+
+        if (entry.unique_id or "").startswith(GOOGLE_ID_PREFIX):
+            self._abort_if_unique_id_mismatch(reason="wrong_account")
+        elif (protects := registered[entry.entry_id]) and nest_ids.isdisjoint(protects):
+            return self.async_abort(reason="protects_not_found")
+
+        # Nest and Google have different IDs for the same home.
+        if not set(entry.options.get(CONF_HOMES, [])) <= set(self._homes):
+            self._pending_entry = (entry.title, data)
+            return self._async_show_homes_form()
+        return self._async_create_or_update_entry(data, email, same_account=True)
 
     async def async_step_extension(
         self, user_input: dict[str, Any] | None = None
@@ -486,9 +639,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self._async_show_homes_form({CONF_HOMES: "no_homes_selected"})
 
         title, data = self._pending_entry
-        return self.async_create_entry(
-            title=title, data=data, options=homes_options(selected, self._homes)
-        )
+        options = homes_options(selected, self._homes)
+        if self._entry_being_updated():
+            return self._async_create_or_update_entry(
+                data, title, same_account=True, options=options
+            )
+        return self.async_create_entry(title=title, data=data, options=options)
 
     async def async_step_reauth(
         self, user_input: dict[str, Any] | None = None

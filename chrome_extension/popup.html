@@ -59,6 +59,11 @@ button.copy-btn {
   margin-top: 8px;
 }
 button.copy-btn:hover { background: #388e3c; }
+button.cancel-btn {
+  background: #757575;
+  margin-top: 8px;
+}
+button.cancel-btn:hover { background: #616161; }
 .warning {
   font-size: 12px;
   color: #e65100;
@@ -119,35 +124,25 @@ button.copy-btn:hover { background: #388e3c; }
 </head>
 <body>
   <h2>Nest Auth Helper</h2>
-  <p>Extract credentials for the <strong>ha-nest-protect</strong> Home Assistant integration.</p>
-  <p>Click the button below — it will open home.nest.com and capture your credentials automatically once you sign in.</p>
+  <p>Capture the Google Home callback for the <strong>ha-nest-protect</strong> Home Assistant integration.</p>
+  <p>Click the button, then open the sign-in link from Home Assistant and finish signing in. If Google rejects the sign-in, try Incognito and allow this extension there.</p>
 
-  <button id="extract_btn">Extract Credentials</button>
+  <button id="extract_btn">Capture Google Home callback</button>
+  <button id="cancel_btn" class="cancel-btn" style="display:none;">Cancel</button>
 
   <div id="status_area"></div>
 
   <div id="output_area" class="output-area" style="display:none;">
-    <label for="auth_code">Your Authentication Code</label>
+    <label for="auth_code">Google Home callback</label>
     <textarea id="auth_code" readonly></textarea>
     <button id="copy_btn" class="copy-btn">Copy Code</button>
-    <p class="warning">Do not share this code — it contains your Google session credentials.</p>
+    <p class="warning">Do not share this value — it gives access to your Google Home account.</p>
   </div>
 
   <button id="debug_toggle" class="debug-toggle">▶ Debug logs</button>
   <div id="debug_area" style="display:none;">
     <pre id="debug_log">(no logs yet)</pre>
   </div>
-  <div id="debug_decoded" style="display:none;">
-    <div class="debug-field">
-      <label for="debug_issue_token">issue_token</label>
-      <textarea id="debug_issue_token" readonly></textarea>
-    </div>
-    <div class="debug-field">
-      <label for="debug_cookies">cookies</label>
-      <textarea id="debug_cookies" readonly></textarea>
-    </div>
-  </div>
-
   <script src="popup.js"></script>
 </body>
 </html>

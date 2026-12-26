@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Nest Auth Helper",
-  "version": "1.0.0",
-  "description": "Extract authentication credentials for the ha-nest-protect Home Assistant integration",
+  "version": "1.1.1",
+  "description": "Capture the Google Home sign-in callback for the ha-nest-protect Home Assistant integration",
   "browser_specific_settings": {
     "gecko": {
       "id": "nest-auth-helper@iMicknl",
@@ -10,12 +10,11 @@
     }
   },
   "permissions": [
-    "cookies",
     "webRequest",
-    "tabs"
+    "webNavigation",
+    "storage"
   ],
   "host_permissions": [
-    "https://home.nest.com/*",
     "https://accounts.google.com/*"
   ],
   "background": {
@@ -32,5 +31,6 @@
   "icons": {
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
-  }
+  },
+  "incognito": "spanning"
 }

@@ -1,11 +1,6 @@
 const browser = globalThis.browser ?? globalThis.chrome;
-const isFirefox = typeof browser.runtime.getBrowserInfo === "function";
-
-let capturedData = {
-  issueToken: null,
-  cookies: null,
-  listening: false,
-};
+const CALLBACK_PREFIX =
+  "com.google.sso.498579633514-hhlrn8mcjv1427j0s19dgfoe5cqaba4l:/authCallback";
 
 const debugLogs = [];
 function log(msg) {
@@ -15,125 +10,91 @@ function log(msg) {
   if (debugLogs.length > 200) debugLogs.shift();
 }
 
-const FIRST_PARTY_AUTH_COOKIES = new Set([
-  "SID", "HSID", "SSID", "APISID", "SAPISID",
-]);
-
-// Used when the Cookie header is unavailable, so only Google sign-in cookies
-// are exported instead of every accounts.google.com cookie.
-const GOOGLE_SESSION_COOKIES = new Set([
-  ...FIRST_PARTY_AUTH_COOKIES,
-  "SIDCC", "NID", "OSID", "__Secure-OSID", "LSID", "__Host-GAPS",
-  "ACCOUNT_CHOOSER", "SMSV",
-]);
-// Matches the __Secure-/__Host- 1P/3P variants (PSID, PSIDTS, PSIDCC, PSIDRTS,
-// PAPISID, PLSID); Google adds to this family over time.
-const GOOGLE_SESSION_COOKIE_PATTERN = /^__(Secure|Host)-\dP(SID|APISID|LSID)/;
-
-function isGoogleSessionCookie(name) {
-  return GOOGLE_SESSION_COOKIES.has(name) || GOOGLE_SESSION_COOKIE_PATTERN.test(name);
+function callbackFrom(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const decoded = decodeURIComponent(value);
+  for (const candidate of [value, decoded]) {
+    const start = candidate.indexOf(CALLBACK_PREFIX);
+    if (start === -1) continue;
+    const match = candidate.slice(start).match(/^[^\s'"<>]+/);
+    if (match && /(?:\?|&)(?:authorization_)?code=/.test(match[0])) {
+      return match[0];
+    }
+  }
+  return null;
 }
 
-function startListening() {
-  capturedData = { issueToken: null, cookies: null, listening: true };
+async function readState() {
+  const stored = await browser.storage.session.get({
+    callback: null,
+    listening: false,
+  });
+  return stored;
+}
 
-  if (!browser.webRequest.onBeforeRequest.hasListener(captureIssueToken)) {
-    browser.webRequest.onBeforeRequest.addListener(captureIssueToken, {
-      urls: ["https://accounts.google.com/o/oauth2/iframerpc*"],
-      types: ["xmlhttprequest", "sub_frame", "main_frame"],
+async function saveCallback(callback) {
+  log(`callback captured (${callback.length} chars)`);
+  await browser.storage.session.set({ callback, listening: false });
+  browser.action.setBadgeText({ text: "✓" });
+  browser.action.setBadgeBackgroundColor({ color: "#4CAF50" });
+}
+
+function captureRedirect(details) {
+  const callback = callbackFrom(details.redirectUrl) || callbackFrom(details.url);
+  if (callback) saveCallback(callback);
+}
+
+function captureLocation(details) {
+  const location = (details.responseHeaders || []).find(
+    (header) => header.name.toLowerCase() === "location"
+  );
+  const callback = callbackFrom(location?.value) || callbackFrom(details.url);
+  if (callback) saveCallback(callback);
+}
+
+function captureFailedNavigation(details) {
+  const callback = callbackFrom(details.url);
+  if (callback) saveCallback(callback);
+}
+
+async function startListening() {
+  await browser.storage.session.set({ callback: null, listening: true });
+  browser.action.setBadgeText({ text: "..." });
+  browser.action.setBadgeBackgroundColor({ color: "#FF9800" });
+
+  if (!browser.webRequest.onBeforeRedirect.hasListener(captureRedirect)) {
+    browser.webRequest.onBeforeRedirect.addListener(captureRedirect, {
+      urls: ["https://accounts.google.com/*"],
     });
   }
-
-  if (!browser.webRequest.onSendHeaders.hasListener(captureRequestCookies)) {
-    const extraOpts = isFirefox ? ["requestHeaders"] : ["requestHeaders", "extraHeaders"];
-    browser.webRequest.onSendHeaders.addListener(
-      captureRequestCookies,
-      {
-        urls: ["https://accounts.google.com/o/oauth2/iframerpc*"],
-        types: ["xmlhttprequest", "sub_frame", "main_frame"],
-      },
-      extraOpts
+  if (!browser.webRequest.onHeadersReceived.hasListener(captureLocation)) {
+    const extra = ["responseHeaders"];
+    if (typeof browser.runtime.getBrowserInfo !== "function") {
+      extra.push("extraHeaders");
+    }
+    browser.webRequest.onHeadersReceived.addListener(
+      captureLocation,
+      { urls: ["https://accounts.google.com/*"] },
+      extra
     );
   }
+  if (!browser.webNavigation.onErrorOccurred.hasListener(captureFailedNavigation)) {
+    browser.webNavigation.onErrorOccurred.addListener(captureFailedNavigation);
+  }
+  log("listening for Google Home callback");
 }
 
-function stopListening() {
-  capturedData.listening = false;
-  if (browser.webRequest.onBeforeRequest.hasListener(captureIssueToken)) {
-    browser.webRequest.onBeforeRequest.removeListener(captureIssueToken);
+async function stopListening() {
+  const state = await readState();
+  await browser.storage.session.set({ ...state, listening: false });
+  if (browser.webRequest.onBeforeRedirect.hasListener(captureRedirect)) {
+    browser.webRequest.onBeforeRedirect.removeListener(captureRedirect);
   }
-  if (browser.webRequest.onSendHeaders.hasListener(captureRequestCookies)) {
-    browser.webRequest.onSendHeaders.removeListener(captureRequestCookies);
+  if (browser.webRequest.onHeadersReceived.hasListener(captureLocation)) {
+    browser.webRequest.onHeadersReceived.removeListener(captureLocation);
   }
-}
-
-function captureIssueToken(details) {
-  log(`onBeforeRequest: ${details.url.substring(0, 80)}`);
-  if (details.url.includes("action=issueToken")) {
-    log("issueToken captured");
-    capturedData.issueToken = details.url;
-    checkComplete();
-  }
-}
-
-function captureRequestCookies(details) {
-  log(`onSendHeaders: ${details.url.substring(0, 80)}`);
-  if (!details.url.includes("action=issueToken")) return;
-
-  const cookieMap = new Map();
-
-  const cookieHeader = details.requestHeaders.find(
-    (h) => h.name.toLowerCase() === "cookie"
-  );
-  log(`cookie header found: ${!!cookieHeader} | headers: ${details.requestHeaders.map(h => h.name).join(", ")}`);
-
-  if (cookieHeader) {
-    cookieHeader.value.split("; ").forEach((pair) => {
-      const eqIdx = pair.indexOf("=");
-      if (eqIdx > 0) {
-        cookieMap.set(pair.substring(0, eqIdx), pair.substring(eqIdx + 1));
-      }
-    });
-    log(`cookies from header: ${cookieMap.size}`);
-  }
-
-  browser.cookies.getAll({ url: "https://accounts.google.com" }).then((cookies) => {
-    log(`cookies.getAll: ${cookies?.length ?? 0} cookies [${cookies?.map(c => c.name).join(", ")}]`);
-    if (cookies) {
-      const fromHeader = cookieMap.size > 0;
-      for (const c of cookies) {
-        if (cookieMap.has(c.name)) continue;
-        const relevant = fromHeader
-          ? FIRST_PARTY_AUTH_COOKIES.has(c.name)
-          : isGoogleSessionCookie(c.name);
-        if (relevant) cookieMap.set(c.name, c.value);
-      }
-    }
-
-    log(`final cookieMap: ${cookieMap.size} keys [${[...cookieMap.keys()].join(", ")}]`);
-    if (cookieMap.size === 0) {
-      log("WARNING: no cookies found, aborting");
-      return;
-    }
-
-    capturedData.cookies = Array.from(cookieMap.entries())
-      .map(([name, value]) => `${name}=${value}`)
-      .join("; ");
-
-    checkComplete();
-  });
-}
-
-function checkComplete() {
-  if (capturedData.issueToken && capturedData.cookies) {
-    stopListening();
-    browser.action.setBadgeText({ text: "✓" });
-    browser.action.setBadgeBackgroundColor({ color: "#4CAF50" });
-    // Firefox (before 149) only allows openPopup() from a user gesture, and
-    // this runs from a webRequest callback, so rely on the badge there.
-    if (!isFirefox) {
-      browser.action.openPopup();
-    }
+  if (browser.webNavigation.onErrorOccurred.hasListener(captureFailedNavigation)) {
+    browser.webNavigation.onErrorOccurred.removeListener(captureFailedNavigation);
   }
 }
 
@@ -144,27 +105,24 @@ browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.action === "startCapture") {
-    log("startCapture received");
-    startListening();
-    browser.action.setBadgeText({ text: "..." });
-    browser.action.setBadgeBackgroundColor({ color: "#FF9800" });
-
-    browser.tabs.create({ url: "https://home.nest.com/" }).then(() => {
-      sendResponse({ status: "started" });
-    });
+    startListening().then(() => sendResponse({ status: "started" }));
     return true;
   }
 
   if (message.action === "getStatus") {
-    sendResponse(capturedData);
-    return false;
+    readState().then(sendResponse);
+    return true;
   }
 
   if (message.action === "reset") {
-    stopListening();
-    capturedData = { issueToken: null, cookies: null, listening: false };
-    browser.action.setBadgeText({ text: "" });
-    sendResponse({ status: "reset" });
-    return false;
+    stopListening()
+      .then(() => browser.storage.session.set({ callback: null, listening: false }))
+      .then(() => {
+        browser.action.setBadgeText({ text: "" });
+        sendResponse({ status: "reset" });
+      });
+    return true;
   }
+
+  return false;
 });

@@ -1,0 +1,21 @@
+nest-google-home-signin
+Copyright 2026 Mike Lewis
+
+This product includes software developed at
+homebridge-nest-accfactory (https://github.com/n0rt0nthec4t/homebridge-nest-accfactory),
+Copyright n0rt0nthec4t, licensed under the Apache License, Version 2.0.
+
+This product is a derivative of the cross-platform sign-in helper contributed at
+https://github.com/no1knows/homebridge-nest-accfactory/tree/xplat-sign-in
+(tools/cross-platform-sign-in), Copyright no1knows, also licensed under the
+Apache License, Version 2.0.
+
+Modified files relative to that fork: src/browser.mjs, nest-sign-in.mjs, package.json.
+See CHANGELOG.md and docs/linux-findings.md for the changes and how they were established.
+
+The bundled data/app-context.json and data/objc-catalog.json.gz are redistributed from the
+same upstream sources under Apache-2.0. docs/objc-catalog-full.provenance.txt describes a
+larger catalog capture that upstream rejected as unusable and that is not shipped here.
+
+This project is not affiliated with, endorsed by, or supported by Google LLC or the
+homebridge-nest-accfactory maintainers.
